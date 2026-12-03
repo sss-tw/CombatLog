@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 
+from karazhan_tool.parser import local_lines
 from karazhan_tool.parser.names import (
     FrozenRoster,
     NameResolution,
@@ -165,6 +166,8 @@ def iter_events(
                 continue
             clock = matched.group(2)
             if clock < start or clock > end:
+                continue
+            if not local_lines.is_native(matched.group(3)):
                 continue
             yield parse_body(matched.group(3), roster, known_units=known_units).located(number, clock)
 

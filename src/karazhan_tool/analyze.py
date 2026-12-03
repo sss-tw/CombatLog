@@ -76,6 +76,7 @@ def build_settings(config: RaidConfig, roster: FrozenRoster, rules: dict) -> dic
         "demon_slaying_bosses": rules.get("demon_slaying_bosses") or [],
         "wipe_causes": analysis.get("wipe_causes") or [],
         "known_units": list(config.raw.get("known_units") or []),
+        "raid_groups": config.raw.get("raid_groups") or {},
         "raid_start": config.raid_start,
         "raid_end": config.raid_end,
         "player_classes": {

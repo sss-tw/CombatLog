@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from statistics import median
 
 from karazhan_tool.items import normalize_item_name
+from karazhan_tool.parser import local_lines, wcl
 from karazhan_tool.parser.names import PRONOUNS
 
 
@@ -36,6 +37,10 @@ PRESENCE = {}
 # 两表都查不到的装备算待补，该玩家奥抗不视为已核验。
 ARCANE_RESIST_ITEMS = {}
 ARCANE_RESIST_NAMES = {}
+# 战斗日志里 #LOCAL# ChatLog 行（进入/离开战斗、buff 快照、不在视野、分组、离开团队），按行序。
+CHATLOG = []
+# 日期配置里手填的八队分组；为空时用 ChatLog 分组行还原。
+CONFIG_RAID_GROUPS = {}
 
 
 def configure(settings):
@@ -63,6 +68,10 @@ def configure(settings):
     RAID_END = settings["raid_end"]
     PLAYER_CLASSES = dict(settings["player_classes"])
     NAME_ISSUES = []
+    CONFIG_RAID_GROUPS.clear()
+    CONFIG_RAID_GROUPS.update({
+        int(group): list(members) for group, members in (settings.get("raid_groups") or {}).items()
+    })
     ARCANE_RESIST_ITEMS.clear()
     ARCANE_RESIST_ITEMS.update(ARCANE_RESIST_BASE_ITEMS)
     ARCANE_RESIST_ITEMS.update({
@@ -227,6 +236,7 @@ def seconds(ts):
 
 def parse_lines():
     rows = []
+    CHATLOG.clear()
     with open(LOG_PATH, "r", encoding="utf-8") as handle:
         for number, line in enumerate(handle, 1):
             if not line.startswith(DATE_PREFIX):
@@ -234,11 +244,55 @@ def parse_lines():
             match = re.match(re.escape(DATE_PREFIX) + r"(\d\d:\d\d:\d\d\.\d\d\d)  (.*)", line.rstrip())
             if match:
                 body = match.group(2)
+                if not local_lines.is_native(body):
+                    record = local_lines.parse_chatlog(body)
+                    if record is not None:
+                        record.update(line=number, ts=match.group(1), sec=seconds(match.group(1)))
+                        CHATLOG.append(record)
+                    continue
                 # 记录者本人的死亡写作“你死了。”，统一成其他人的“X死亡了。”句式。
                 if body == "你死了。":
                     body = "你死亡了。"
                 rows.append({"line": number, "ts": match.group(1), "sec": seconds(match.group(1)), "body": body})
     return rows
+
+
+def summarize_chatlog(roster):
+    """整理 ChatLog 记录：记录者战斗段、首个Boss开打时的小队分组、buff 快照、不在视野与离团。"""
+    start_sec = seconds(RAID_START)
+    end_sec = seconds(RAID_END)
+    first_pull = min((seconds(start) for _, start, _ in ENCOUNTERS), default=start_sec)
+    inside = [record for record in CHATLOG if start_sec <= record["sec"] <= end_sec]
+    segments = []
+    for record in inside:
+        if record["kind"] == "combat_enter":
+            segments.append({"start": record["ts"], "end": None})
+        elif record["kind"] == "combat_leave" and segments and segments[-1]["end"] is None:
+            segments[-1]["end"] = record["ts"]
+    groups = local_lines.groups_at(CHATLOG, first_pull)
+    return {
+        "available": bool(CHATLOG),
+        "counts": dict(Counter(record["kind"] for record in inside)),
+        "logger_combat_segments": segments,
+        "groups_at_first_pull": groups,
+        "group_changes": [
+            {"time": record["ts"], "name": record["name"], "group": record["group"]}
+            for record in inside if record["kind"] == "group" and record["sec"] > first_pull
+        ],
+        "snapshots": [
+            {"time": record["ts"], "reason": record["reason"], "name": record["name"],
+             "in_roster": record["name"] in roster, "buffs": record["buffs"]}
+            for record in inside if record["kind"] == "snapshot"
+        ],
+        "out_of_sight": [
+            {"time": record["ts"], "name": record["name"]}
+            for record in inside if record["kind"] == "out_of_sight"
+        ],
+        "left_raid": [
+            {"time": record["ts"], "name": record["name"]}
+            for record in inside if record["kind"] == "leave_raid"
+        ],
+    }
 
 
 def aura_holders_at(rows, roster, aura, cutoff_sec):
@@ -2329,6 +2383,87 @@ def analyze_consumables(rows, roster, parsed_damage, roles):
     }
 
 
+OWL_NAMES = ("红枭", "蓝枭")
+OWL_WAVE_GAP_MS = 60000
+OWL_FINAL_BURN_MS = 10000
+OWL_LOW_HEALTH = 0.05
+
+
+def wcl_owl_issues(roster, start_sec, end_sec):
+    """按 CustomData 的猫头鹰 GUID 与最大生命值判定5%阶段；文件里没有猫头鹰记录时返回 None。
+
+    同名的两只猫头鹰在中文日志里无法区分，有 GUID 时以此为准。
+    """
+    paths = sorted(set(CUSTOM_DATA_FILES))
+    if not paths or CUSTOM_DATA_ANCHOR_MS is None:
+        return None
+    anchor_sec = seconds(CUSTOM_DATA_ANCHOR_TS)
+    start_ms = CUSTOM_DATA_ANCHOR_MS + int((start_sec - anchor_sec) * 1000)
+    end_ms = CUSTOM_DATA_ANCHOR_MS + int((end_sec - anchor_sec + 1.0) * 1000)
+    names = wcl.UnitNames()
+    max_health = {}
+    deaths = {}
+    hits = []
+    types = {"UNIT_INFO", "COMBATANT_INFO", "SPELL_DMG", "SWING", "DEATH"}
+    for path in paths:
+        for event in wcl.iter_events([path], start_ms=start_ms - 1800000, end_ms=end_ms, types=types):
+            names.update(event)
+            if event.ts < start_ms:
+                continue
+            data = event.data
+            if event.type == "UNIT_INFO" and data.get("name") in OWL_NAMES and data.get("max_health"):
+                max_health[data["guid"]] = data["max_health"]
+            elif event.type == "DEATH":
+                deaths[data["guid"]] = event.ts
+            elif event.type == "SPELL_DMG":
+                hits.append((event.ts, data["target"], data["caster"], data["amount"] or 0, data["periodic"]))
+            elif event.type == "SWING":
+                hits.append((event.ts, data["target"], data["attacker"], data["amount"] or 0, False))
+    owl_deaths = sorted((ts, guid) for guid, ts in deaths.items() if guid in max_health)
+    if not owl_deaths:
+        return None
+    waves = []
+    for ts, guid in owl_deaths:
+        if not waves or ts - waves[-1][-1][0] > OWL_WAVE_GAP_MS:
+            waves.append([])
+        waves[-1].append((ts, guid))
+    issues = []
+    for wave_index, wave in enumerate(waves, 1):
+        final_burn = wave[-1][0] - OWL_FINAL_BURN_MS
+        counters = Counter()
+        for death_ms, guid in wave:
+            name = names.name(guid)
+            counters[name] += 1
+            taken = 0
+            crossed = False
+            offenders = Counter()
+            offender_damage = Counter()
+            for ts, target, source, amount, periodic in hits:
+                if target != guid or ts > death_ms:
+                    continue
+                taken += amount
+                if not crossed:
+                    crossed = taken >= max_health[guid] * (1 - OWL_LOW_HEALTH)
+                    continue
+                if periodic or ts >= final_burn or wcl.guid_kind(source) != "player":
+                    continue
+                player = names.name(source)
+                if player in roster:
+                    offenders[player] += 1
+                    offender_damage[player] += amount
+            for player in sorted(offenders, key=lambda item: (-offender_damage[item], item)):
+                issues.append({
+                    "wave": wave_index,
+                    "owl": "%s%d" % (name, counters[name]),
+                    "player": player,
+                    "hits": offenders[player],
+                    "damage": offender_damage[player],
+                    "death_offset": round((death_ms - CUSTOM_DATA_ANCHOR_MS) / 1000 + anchor_sec - start_sec, 2),
+                    "method": "CustomData 按猫头鹰GUID与最大生命值判定5%阶段",
+                })
+    return issues
+
+
 def analyze_narmuun(rows, roster, parsed_damage, roles):
     start, end = encounter_window("守护者纳尔穆恩")
     start_sec, end_sec = seconds(start), seconds(end)
@@ -2468,7 +2603,8 @@ def analyze_narmuun(rows, roster, parsed_damage, roles):
             if caster in decursers:
                 decurse_counts[caster] += 1
 
-    raw_owl_starts = sorted(set(
+    guid_owl_issues = wcl_owl_issues(roster, start_sec, end_sec)
+    raw_owl_starts = [] if guid_owl_issues is not None else sorted(set(
         row["sec"] for row in rows
         if start_sec <= row["sec"] <= end_sec
         and re.match(r"红枭受到了红色猫头鹰光环效果", row["body"])
@@ -2530,6 +2666,8 @@ def analyze_narmuun(rows, roster, parsed_damage, roles):
                         "method": "同名单位无GUID，按每次死亡间的累计伤害反推5%阶段",
                     })
                 segment_start = death_sec + 0.001
+    if guid_owl_issues is not None:
+        owl_issues = guid_owl_issues
 
     return {
         "boss": "守护者纳尔穆恩",
@@ -5340,6 +5478,9 @@ def analyze(settings):
     rows = parse_lines()
     roster = build_roster(rows)
     PRESENCE = compute_presence(rows, roster)
+    chatlog = summarize_chatlog(roster)
+    RAID_GROUPS.clear()
+    RAID_GROUPS.update(CONFIG_RAID_GROUPS or chatlog["groups_at_first_pull"])
     dps, parsed_damage = analyze_dps(rows, roster)
     roles = analyze_roles(rows, roster, parsed_damage, dps["players"])
     role_by_name = dict((item["name"], item["role"]) for item in roles)
@@ -5364,10 +5505,15 @@ def analyze(settings):
                 "旧版中文战斗日志不含GUID、职业字段、最大生命值或血量百分比。",
                 "职业与法系/物理分类由实际技能构成推断；近战攻击萨满、非坦克非治疗圣骑士按物理近战，猎人按实际近战/远程技能判定。",
                 "大多数团队Buff获得事件不记录施法者；骑士祝福按高级日志整场施放次数最多的祝福推定责任人。",
-                "未提供本周八队分组；普通Buff按玩家实际失效与重新获得记录检查及时性，风怒覆盖不做可靠判定。",
+                (
+                    "八队分组来自%s。" % ("日期配置" if CONFIG_RAID_GROUPS else "战斗日志 ChatLog 分组记录（首个Boss开打时）")
+                    if RAID_GROUPS else
+                    "未提供本周八队分组；普通Buff按玩家实际失效与重新获得记录检查及时性，风怒覆盖不做可靠判定。"
+                ),
                 "错误驱散为关联筛查：解除奥术压力后0.75秒内至少3人各承受800以上奥术能量伤害；大领主印记解除前后0.1秒内出现单次5000以上的高伤暗影新星即计错，普通约1300的暗影新星排除。",
             ],
         },
+        "chatlog": chatlog,
         "roles": roles,
         "dps": dps,
         "buffs": buffs,

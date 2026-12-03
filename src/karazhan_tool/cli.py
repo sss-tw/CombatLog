@@ -15,12 +15,14 @@ from karazhan_tool.config import RaidConfig, load_config
 from karazhan_tool.golden import extract_metrics, load_json
 from karazhan_tool.hashing import canonical_sha256, sha256_file
 from karazhan_tool.items import export_arcane_items, write_table
+from karazhan_tool.parser import wcl
 from karazhan_tool.parser.evidence import read_lines
 from karazhan_tool.parser.events import iter_events, summarize
 from karazhan_tool.parser.roster import freeze_roster, roster_to_dict
 from karazhan_tool.render.model import build_model
 from karazhan_tool.review_pack import build_review_pack, dump_pack
 from karazhan_tool.site import check_gate, publish
+from karazhan_tool.timeutil import epoch_ms_to_local
 from karazhan_tool.validate import validate
 
 
@@ -76,7 +78,14 @@ def main(argv: list[str] | None = None) -> int:
     resists.add_argument("--config", required=True, type=Path, action="append", help="可多次给出；扫描其 CustomData 中出现过的装备")
     resists.add_argument("--out", type=Path, default=Path("config") / "equipment_arcane_resistance.json")
 
+    wcl_scan = subparsers.add_parser("wcl-scan", help="列出 VanillaWCL 文件（按时间排序），可统计事件类型")
+    wcl_scan.add_argument("--dir", required=True, type=Path, help="CustomData 目录")
+    wcl_scan.add_argument("--character", help="角色名；服务器名含下划线时用来定位文件名")
+    wcl_scan.add_argument("--count", action="store_true", help="逐行统计每个文件的事件类型（大文件较慢）")
+
     args = parser.parse_args(argv)
+    if args.command == "wcl-scan":
+        return _wcl_scan(args.dir, args.character, args.count)
     if args.command == "item-resists":
         files = []
         for path in args.config:
@@ -127,6 +136,34 @@ def main(argv: list[str] | None = None) -> int:
         return _evidence(args.config, args.line, args.before, args.after, args.raw)
     parser.error("未知命令")
     return 2
+
+
+def _local_label(epoch_ms: int) -> str:
+    day, clock = epoch_ms_to_local(epoch_ms, wcl.LOCAL_TIMEZONE)
+    return f"{day} {clock}"
+
+
+def _wcl_scan(directory: Path, character: str | None, count: bool) -> int:
+    files = wcl.discover_files(directory, character=character)
+    if not files:
+        print(f"{directory} 下没有 VanillaWCL 文件")
+        return 1
+    for item in files:
+        size = item.path.stat().st_size / 1048576
+        kind = "当前" if item.backup_sec is None else f"{item.label} {_local_label(item.backup_sec * 1000)}"
+        print(f"{item.path.name}  {size:.0f} MB  {item.server}/{item.character}  {kind}")
+        if not count:
+            continue
+        types: dict[str, int] = {}
+        first = last = None
+        for event in wcl.iter_events([item.path]):
+            types[event.type] = types.get(event.type, 0) + 1
+            first = event.ts if first is None else first
+            last = event.ts
+        if first is not None:
+            print(f"  事件时间 {_local_label(first)} ~ {_local_label(last)}")
+        print("  " + "  ".join(f"{name} {value}" for name, value in sorted(types.items(), key=lambda pair: -pair[1])))
+    return 0
 
 
 def _analyze(config_path: Path, rules_path: Path | None) -> int:
