@@ -2429,7 +2429,7 @@ def wcl_owl_issues(roster, start_sec, end_sec):
         waves[-1].append((ts, guid))
     issues = []
     for wave_index, wave in enumerate(waves, 1):
-        final_burn = wave[-1][0] - OWL_FINAL_BURN_MS
+        final_burn = min(wave[0][0], wave[-1][0] - OWL_FINAL_BURN_MS)
         counters = Counter()
         for death_ms, guid in wave:
             name = names.name(guid)
@@ -2625,7 +2625,7 @@ def analyze_narmuun(rows, roster, parsed_damage, roles):
             if wave_start <= row["sec"] < wave_end
             and row["body"] in ("红枭死亡了。", "蓝枭死亡了。")
         )
-        final_burn_start = deaths[-1] - 10.0 if deaths else wave_end
+        final_burn_start = min(deaths[0], deaths[-1] - 10.0) if deaths else wave_end
         for target in ("红枭", "蓝枭"):
             target_deaths = sorted(
                 row["sec"] for row in rows
