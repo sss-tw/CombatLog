@@ -892,6 +892,14 @@ def analyze_dps(rows, roster):
     }, parsed
 
 
+def is_melee_shaman_profile(melee_actions, total_damage_actions):
+    """零星自动攻击不代表近战萨满；至少20次且占伤害动作10%才按近战。"""
+    return (
+        melee_actions >= 20
+        and melee_actions * 10 >= total_damage_actions
+    )
+
+
 def analyze_roles(rows, roster, parsed_damage, dps_players):
     raid_start_sec, raid_end_sec = seconds(RAID_START), seconds(RAID_END)
     damage_by_player = defaultdict(Counter)
@@ -977,7 +985,10 @@ def analyze_roles(rows, roster, parsed_damage, dps_players):
         )
         shaman_is_melee = (
             base_class == "萨满"
-            and damage_by_player[player]["近战"] > 0
+            and is_melee_shaman_profile(
+                damage_by_player[player]["近战"],
+                damage_actions[player],
+            )
         )
         if is_tank:
             role = "坦克"

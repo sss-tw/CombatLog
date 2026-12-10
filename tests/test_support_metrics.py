@@ -57,6 +57,11 @@ class SupportMetricTests(unittest.TestCase):
         self.assertFalse(engine.is_tracked_regular_consumable("屠魔药剂"))
         self.assertTrue(engine.is_tracked_regular_consumable("奥法巨人药剂"))
 
+    def test_shaman_requires_sustained_melee_actions(self):
+        self.assertFalse(engine.is_melee_shaman_profile(14, 2447))
+        self.assertFalse(engine.is_melee_shaman_profile(19, 100))
+        self.assertTrue(engine.is_melee_shaman_profile(20, 200))
+
 
 if __name__ == "__main__":
     unittest.main()
