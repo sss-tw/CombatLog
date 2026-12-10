@@ -133,6 +133,10 @@ FIELD_LABELS = {
     "effect": "效果", "bait": "引眼人员", "exempt_from_crawler": "爬行者检查豁免",
     "bait_counts": "引眼次数", "dispeller_counts": "驱散次数",
     "episodes": "每次处理记录", "shackle": "镣铐机制", "crystal": "水晶机制",
+    "dispel_count": "驱散", "armor_reduction_count": "破甲",
+    "resurrection_count": "复活", "death_count": "死亡人数",
+    "first_targets": "首个目标", "markers": "标记",
+    "uncertain_count": "可能非首个数量", "healer_cast_check": "治疗施法检查",
 }
 
 SECTION_LABELS = {
@@ -583,11 +587,39 @@ def build_model(report, notes=None):
             physical.append(row)
         else:
             caster.append(row)
+    for group_rows in (physical, caster):
+        first_damage = group_rows[0]["damage"] if group_rows else 0
+        for row in group_rows:
+            row["first_place_pct"] = (
+                "%g%%" % round(row["damage"] * 100.0 / first_damage, 1)
+                if first_damage else "0%"
+            )
     damage_columns = [
         ("rank", "总排名"), ("name", "玩家"), ("class", "职业"),
         ("role", "职责"), ("damage", "总伤害"), ("dps", "每秒伤害"),
+        ("first_place_pct", "（%）"),
         ("top_skills", "主要技能"),
     ]
+    role_details = {
+        item["name"]: item for item in report.get("roles", [])
+    }
+    support_players = report.get("support_metrics", {}).get("players", {})
+
+    def support_rows(metric):
+        rows = []
+        for player, values in support_players.items():
+            count = values.get(metric)
+            if count is None:
+                continue
+            details = role_details.get(player, {})
+            rows.append({
+                "player": player,
+                "class": details.get("class"),
+                "role": details.get("role"),
+                "count": count,
+            })
+        return sorted(rows, key=lambda item: (-item["count"], item["player"]))
+
     sections.append({
         "title": "伤害统计",
         "notes": [
@@ -596,12 +628,56 @@ def build_model(report, notes=None):
                 "总伤害包含全部小怪和首领；每秒伤害等于总伤害除以全队活跃战斗时间。"
                 "混合职业按实际技能构成归类。",
             ),
+            callout(
+                "辅助动作统计",
+                "按成功施放行去重计数；有对应职业功能但没有记录显示0，"
+                "无该功能的职业不列入对应表。复活只统计牧师复活术、"
+                "圣骑士救赎和萨满先祖之魂，德鲁伊不计。",
+            ),
         ],
         "tables": [
             selected_table("物理职业", physical, damage_columns),
             selected_table("法系职业", caster, damage_columns),
+            selected_table("驱散统计", support_rows("dispel_count"), [
+                ("player", "玩家"), ("class", "职业"), ("role", "职责"),
+                ("count", "驱散次数"),
+            ]),
+            selected_table("破甲统计", support_rows("armor_reduction_count"), [
+                ("player", "玩家"), ("class", "职业"), ("role", "职责"),
+                ("count", "破甲次数"),
+            ]),
+            selected_table("复活统计", support_rows("resurrection_count"), [
+                ("player", "玩家"), ("class", "职业"), ("role", "职责"),
+                ("count", "复活次数"),
+            ]),
         ],
     })
+
+    if "add_first_targets" in report:
+        add_targets = report["add_first_targets"]
+        sections.append({
+            "title": "小怪首目标检查",
+            "notes": [
+                callout(
+                    "只看非首领战的大量死亡",
+                    add_targets.get("method") or
+                    "只检查排除首领战后死亡至少4人的小怪战斗；该项不计入个人错误。",
+                    "warning",
+                ),
+            ],
+            "tables": [
+                selected_table("大量死亡战斗中的小怪首目标", add_targets.get("waves", []), [
+                    ("battle", "战斗段"), ("death_count", "死亡人数"),
+                    ("wave", "怪物波次"), ("monster_count", "怪物数"),
+                    ("first_attack_span", "进入战斗时间"), ("first_targets", "首个目标"),
+                    ("markers", "标记"), ("uncertain_count", "可能非首个数量"),
+                    ("healer_cast_check", "治疗施法检查"),
+                ], empty=(
+                    "本周没有排除首领战后死亡至少4人的小怪战斗"
+                    if add_targets.get("available") else "本周日志没有小怪首目标记录"
+                )),
+            ],
+        })
 
     blessing_assignments = {}
     druid_casts = {}
@@ -971,6 +1047,9 @@ def build_model(report, notes=None):
             ]),
             selected_table("2. 死于国王之怒或黑水", king.get("mechanic_deaths", []), [
                 ("player", "玩家"), ("mechanic", "机制"), ("ts", "时间"), ("damage", "致死伤害"),
+            ]),
+            selected_table("2.1 最后一波国王之怒（胜利结算，不计错）", king.get("ignored_final_fury_deaths", []), [
+                ("player", "玩家"), ("mechanic", "机制"), ("ts", "时间"), ("damage", "伤害"),
             ]),
             selected_table("3. 黑暗屈从下跪不及时", king.get("late_bows", []), [
                 ("player", "玩家"), ("applied_offset", "获得"),

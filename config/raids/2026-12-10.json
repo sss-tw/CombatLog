@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-10",
+  "timezone": "+08:00",
+  "combat_log": "C:\\wow-turtle\\Logs\\WoWCombatLog_20261210_卡拉赞之塔.txt",
+  "raw_combat_log": "C:\\wow-turtle\\Logs\\WoWRawCombatLog_20261210.txt",
+  "custom_data": "C:\\wow-turtle\\Logs\\VanillaWCL_Basin_of_Stars_旧德二世_20261210.txt",
+  "input_notes": [
+    "三份输入于2026-12-10 13:50后冻结，原文件已停止写入本次卡拉赞战斗。",
+    "普通日志包含ChatLog扩展行，包括团队分组、增益快照和怪物进入战斗时的首个目标。",
+    "小怪首目标只检查排除Boss战后死亡至少4人的战斗段，不计入个人错误。"
+  ],
+  "raid_start": "12:21:44.692",
+  "raid_end": "13:38:06.320",
+  "zone_names": [
+    "卡拉赞之塔"
+  ],
+  "logger_identity": {
+    "guid": "0x00000000005061FB",
+    "name": "旧德二世"
+  },
+  "roster_overrides": [],
+  "features": {
+    "add_first_targets": true,
+    "dps_support_metrics": true,
+    "add_target_owner_overrides": {
+      "大地之力图腾V": "盛气凌人"
+    }
+  },
+  "encounters": [
+    {
+      "name": "守护者纳尔穆恩",
+      "start": "12:27:15.191",
+      "end": "12:30:46.685"
+    },
+    {
+      "name": "魔网观察者因塔苟斯",
+      "start": "12:35:14.763",
+      "end": "12:37:28.314"
+    },
+    {
+      "name": "阿诺玛鲁斯",
+      "start": "12:43:25.597",
+      "end": "12:45:09.560"
+    },
+    {
+      "name": "麦迪文的回响",
+      "start": "12:53:36.341",
+      "end": "12:54:55.520"
+    },
+    {
+      "name": "国王（国际象棋）",
+      "start": "12:58:38.422",
+      "end": "13:01:45.341"
+    },
+    {
+      "name": "桑夫·塔斯达尔",
+      "start": "13:08:40.632",
+      "end": "13:11:28.124"
+    },
+    {
+      "name": "破碎者鲁普图兰",
+      "start": "13:14:58.373",
+      "end": "13:18:04.801"
+    },
+    {
+      "name": "库鲁尔",
+      "start": "13:27:21.534",
+      "end": "13:29:57.014"
+    },
+    {
+      "name": "孟菲斯托斯",
+      "start": "13:33:44.816",
+      "end": "13:38:06.320"
+    }
+  ],
+  "raid_groups": {},
+  "class_overrides": {},
+  "role_overrides": {},
+  "curse_assignments": {},
+  "known_units": [
+    "苍白的骑兵",
+    "枯萎的兵卒"
+  ],
+  "analysis": {
+    "prep_start": "12:14:00.000",
+    "custom_data_anchor": {
+      "epoch_ms": 1796877046632,
+      "log_time": "12:30:46.685",
+      "note": "守护者纳尔穆恩死亡事件对齐；CustomData 12:30:46.632 对应普通日志 12:30:46.685。"
+    },
+    "custom_data_files": [
+      "C:\\wow-turtle\\Logs\\VanillaWCL_Basin_of_Stars_旧德二世_20261210.txt"
+    ],
+    "wipe_causes": []
+  }
+}

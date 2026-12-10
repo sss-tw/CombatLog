@@ -31,6 +31,33 @@ class LocalLineTests(unittest.TestCase):
             {"kind": "group", "name": "甲", "class_id": "DRUID", "group": 3},
         )
         self.assertEqual(local_lines.parse_chatlog("#LOCAL# ChatLog：离开团队 甲"), {"kind": "leave_raid", "name": "甲"})
+        self.assertEqual(
+            local_lines.parse_chatlog(
+                "#LOCAL# ChatLog：怪物进战斗 影爪狼人(0xF13000F1F1276B23)[标记8] 首个目标：乙"
+            ),
+            {
+                "kind": "monster_combat",
+                "monster": "影爪狼人",
+                "guid": "0xf13000f1f1276b23",
+                "marker": 8,
+                "target": "乙",
+                "uncertain": False,
+            },
+        )
+        self.assertEqual(
+            local_lines.parse_chatlog(
+                "#LOCAL# ChatLog：怪物进战斗 幽灵工人(0xF13000F1EE276B21) "
+                "首个目标：众神之怒 (发现时已在战斗，可能不是第一个)"
+            ),
+            {
+                "kind": "monster_combat",
+                "monster": "幽灵工人",
+                "guid": "0xf13000f1ee276b21",
+                "marker": None,
+                "target": "众神之怒",
+                "uncertain": True,
+            },
+        )
 
     def test_groups_at(self):
         records = [

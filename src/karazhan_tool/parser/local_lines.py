@@ -18,6 +18,13 @@ _SNAPSHOT_RE = re.compile(r"^快照\((?P<reason>[^)]+)\) (?P<name>\S+) buff：(?
 _OUT_OF_SIGHT_RE = re.compile(r"^不在视野 (?P<name>\S+)$")
 _GROUP_RE = re.compile(r"^分组 (?P<name>\S+) (?P<class_id>[A-Z]+) (?P<group>\d+)$")
 _LEAVE_RE = re.compile(r"^离开团队 (?P<name>\S+)$")
+_MONSTER_COMBAT_RE = re.compile(
+    r"^怪物进战斗 (?P<monster>.+?)"
+    r"\((?P<guid>0x[0-9A-Fa-f]+)\)"
+    r"(?:\[标记(?P<marker>\d+)\])?"
+    r" 首个目标：(?P<target>.+?)"
+    r"(?P<uncertain> \(发现时已在战斗，可能不是第一个\))?$"
+)
 
 
 def is_local(body: str) -> bool:
@@ -77,6 +84,16 @@ def parse_chatlog(body: str) -> dict | None:
     match = _LEAVE_RE.match(content)
     if match:
         return {"kind": "leave_raid", "name": match.group("name")}
+    match = _MONSTER_COMBAT_RE.match(content)
+    if match:
+        return {
+            "kind": "monster_combat",
+            "monster": match.group("monster"),
+            "guid": match.group("guid").lower(),
+            "marker": int(match.group("marker")) if match.group("marker") else None,
+            "target": match.group("target"),
+            "uncertain": bool(match.group("uncertain")),
+        }
     return None
 
 

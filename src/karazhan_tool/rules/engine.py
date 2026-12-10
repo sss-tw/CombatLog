@@ -41,6 +41,7 @@ ARCANE_RESIST_NAMES = {}
 CHATLOG = []
 # 日期配置里手填的八队分组；为空时用 ChatLog 分组行还原。
 CONFIG_RAID_GROUPS = {}
+FEATURES = {}
 
 
 def configure(settings):
@@ -72,6 +73,8 @@ def configure(settings):
     CONFIG_RAID_GROUPS.update({
         int(group): list(members) for group, members in (settings.get("raid_groups") or {}).items()
     })
+    FEATURES.clear()
+    FEATURES.update(settings.get("features") or {})
     ARCANE_RESIST_ITEMS.clear()
     ARCANE_RESIST_ITEMS.update(ARCANE_RESIST_BASE_ITEMS)
     ARCANE_RESIST_ITEMS.update({
@@ -206,6 +209,11 @@ CLASS_SPELLS = {
 
 MAGIC_SCHOOLS = ("火焰", "冰霜", "奥术", "暗影", "自然", "神圣")
 DISPEL_SPELLS = ("驱散魔法", "解除诅咒", "解除次级诅咒", "净化", "净化术", "清洁术", "消毒术", "驱毒术", "祛病术")
+ARMOR_REDUCTION_SPELLS = ("破甲攻击", "破甲")
+RESURRECTION_SPELLS = ("复活术", "救赎", "先祖之魂")
+DISPEL_CLASSES = {"法师", "德鲁伊", "牧师", "圣骑士", "萨满"}
+ARMOR_REDUCTION_CLASSES = {"战士", "盗贼"}
+RESURRECTION_CLASSES = {"牧师", "圣骑士", "萨满"}
 CURSES = ("暗影诅咒", "元素诅咒", "鲁莽诅咒", "语言诅咒", "虚弱诅咒", "痛苦诅咒")
 DRUID_HEALING_SPELLS = ("治疗之触", "回春术", "愈合", "迅捷治愈", "宁静", "生命绽放", "生命之花")
 HEALING_SPELLS = {
@@ -494,7 +502,8 @@ def clock_label(value):
     return "%02d:%02d:%06.3f" % (hour, minute, second)
 
 
-def analyze_add_first_targets(rows, roster, parsed_damage, roles):
+def add_combat_windows(rows, roster, parsed_damage):
+    """切分小怪战斗段；正常离战是硬边界，记录者死亡触发的离战不是。"""
     raid_start_sec, raid_end_sec = seconds(RAID_START), seconds(RAID_END)
     combat_moments = sorted(
         event["sec"] for event in parsed_damage
@@ -504,16 +513,43 @@ def analyze_add_first_targets(rows, roster, parsed_damage, roles):
             or (event["target"] in roster and event["source"] not in roster)
         )
     )
+    if not combat_moments:
+        return []
+
+    logger_deaths = [
+        row["sec"] for row in rows
+        if raid_start_sec <= row["sec"] <= raid_end_sec
+        and row["body"] in (
+            LOGGER_NAME + "死亡了。",
+            "你死亡了。",
+            "你死了。",
+        )
+    ]
+    trusted_leaves = sorted(
+        record["sec"] for record in CHATLOG
+        if record["kind"] == "combat_leave"
+        and raid_start_sec <= record["sec"] <= raid_end_sec
+        and not any(0 <= record["sec"] - death_sec <= 3.0 for death_sec in logger_deaths)
+    )
+
     windows = []
-    if combat_moments:
-        left = combat_moments[0]
-        previous = combat_moments[0]
-        for moment in combat_moments[1:]:
-            if moment - previous > 10.0:
-                windows.append((left, max(previous, left + 1.0)))
-                left = moment
-            previous = moment
-        windows.append((left, max(previous, left + 1.0)))
+    left = combat_moments[0]
+    previous = combat_moments[0]
+    for moment in combat_moments[1:]:
+        normal_leave_between = any(
+            previous <= leave_sec < moment for leave_sec in trusted_leaves
+        )
+        if moment - previous > 10.0 or normal_leave_between:
+            windows.append((left, max(previous, left + 1.0)))
+            left = moment
+        previous = moment
+    windows.append((left, max(previous, left + 1.0)))
+    return windows
+
+
+def analyze_add_first_targets(rows, roster, parsed_damage, roles):
+    raid_start_sec, raid_end_sec = seconds(RAID_START), seconds(RAID_END)
+    windows = add_combat_windows(rows, roster, parsed_damage)
 
     deaths = []
     for row in rows:
@@ -552,65 +588,17 @@ def analyze_add_first_targets(rows, roster, parsed_damage, roles):
 
     if not mass_death_windows:
         return {
-            "method": "按伤害事件间隔10秒切分战斗；排除Boss战，仅保留至少4名不同玩家死亡的小怪战斗段",
+            "available": any(record["kind"] == "monster_combat" for record in CHATLOG),
+            "method": "正常离战优先切分，记录者死亡导致的离战忽略；无可靠离战时按伤害事件间隔10秒切分。排除Boss战，仅保留至少4名不同玩家死亡的小怪战斗段",
             "waves": [],
         }
 
-    anchor_epoch_ms = CUSTOM_DATA_ANCHOR_MS
-    anchor_sec = seconds(CUSTOM_DATA_ANCHOR_TS)
-    range_start_ms = anchor_epoch_ms + int((raid_start_sec - anchor_sec - 3.0) * 1000)
-    range_end_ms = anchor_epoch_ms + int((raid_end_sec - anchor_sec + 3.0) * 1000)
-    paths = sorted(set(CUSTOM_DATA_FILES))
-    guid_names = {}
-    attack_events = []
-    seen_events = set()
-    for path in paths:
-        with open(path, "r", encoding="utf-8") as handle:
-            for line in handle:
-                fields = line.rstrip().split("|")
-                if len(fields) < 3:
-                    continue
-                try:
-                    timestamp = int(fields[0])
-                except ValueError:
-                    continue
-                if not (range_start_ms <= timestamp <= range_end_ms):
-                    continue
-                event_type = fields[1]
-                if event_type == "UNIT_INFO" and len(fields) > 4:
-                    guid_names[fields[2]] = fields[4]
-                    continue
-                target_guid = None
-                source_guid = None
-                spell = event_type
-                if event_type in ("SWING", "SPELL_DMG", "RANGE_DMG") and len(fields) > 3:
-                    target_guid, source_guid = fields[2], fields[3]
-                    if event_type != "SWING" and len(fields) > 4:
-                        spell = event_type + " #" + fields[4]
-                elif event_type == "SPELL_GO" and len(fields) > 5:
-                    source_guid, target_guid = fields[4], fields[5]
-                    spell = "SPELL_GO #" + fields[3]
-                else:
-                    continue
-                if not source_guid.startswith("0xF13"):
-                    continue
-                key = (timestamp, event_type, source_guid, target_guid, spell)
-                if key in seen_events:
-                    continue
-                seen_events.add(key)
-                attack_events.append({
-                    "timestamp": timestamp,
-                    "sec": anchor_sec + (timestamp - anchor_epoch_ms) / 1000.0,
-                    "source_guid": source_guid,
-                    "target_guid": target_guid,
-                    "event": spell,
-                })
-
-    player_by_guid = {
-        guid: name for guid, name in guid_names.items() if name in roster
-    }
     role_by_name = {item["name"]: item["role"] for item in roles}
-    boss_names = set(item[0].replace("（国际象棋）", "") for item in ENCOUNTERS)
+    monster_records = [
+        record for record in CHATLOG
+        if record["kind"] == "monster_combat"
+        and raid_start_sec <= record["sec"] <= raid_end_sec
+    ]
     first_targets = []
     battle_rows = []
     for battle_index, battle in enumerate(mass_death_windows, 1):
@@ -624,30 +612,35 @@ def analyze_add_first_targets(rows, roster, parsed_damage, roles):
             "death_count": len(battle["deaths"]),
         })
         candidates = [
-            item for item in attack_events
+            item for item in monster_records
             if battle["left"] - 2.0 <= item["sec"] <= battle["right"] + 0.5
-            and item["target_guid"] in player_by_guid
-            and guid_names.get(item["source_guid"])
-            and guid_names.get(item["source_guid"]) not in boss_names
         ]
         first_by_guid = {}
-        for item in sorted(candidates, key=lambda value: value["timestamp"]):
-            first_by_guid.setdefault(item["source_guid"], item)
+        for item in sorted(candidates, key=lambda value: (value["sec"], value["line"])):
+            first_by_guid.setdefault(item["guid"], item)
         duplicate_counts = Counter(
-            guid_names[guid] for guid in first_by_guid
+            item["monster"] for item in first_by_guid.values()
         )
         duplicate_index = Counter()
         for guid, item in sorted(
-            first_by_guid.items(), key=lambda pair: pair[1]["timestamp"]
+            first_by_guid.items(), key=lambda pair: (pair[1]["sec"], pair[1]["line"])
         ):
-            monster = guid_names[guid]
+            monster = item["monster"]
             duplicate_index[monster] += 1
             display_monster = (
                 "%s #%d" % (monster, duplicate_index[monster])
                 if duplicate_counts[monster] > 1 else monster
             )
-            target = player_by_guid[item["target_guid"]]
-            target_role = role_by_name.get(target, "未识别")
+            raw_target = item["target"]
+            target = normalize_unit(raw_target) if raw_target in PRONOUNS else raw_target
+            target_owner = (
+                FEATURES.get("add_target_owner_overrides", {}).get(raw_target)
+            )
+            if target_owner:
+                target = "%s（%s）" % (raw_target, target_owner)
+                target_role = ""
+            else:
+                target_role = role_by_name.get(target, "非玩家/召唤物")
             spell_actions = []
             if target_role == "治疗":
                 aliases = (target, "你") if target == LOGGER_NAME and "你" not in PLAYER_CLASSES else (target,)
@@ -674,7 +667,8 @@ def analyze_add_first_targets(rows, roster, parsed_damage, roles):
                 "first_attack": clock_label(item["sec"]),
                 "target": target,
                 "target_role": target_role,
-                "event": item["event"],
+                "marker": item["marker"],
+                "uncertain": item["uncertain"],
                 "healer_cast_check": (
                     "；".join(spell_actions)
                     if spell_actions
@@ -705,11 +699,22 @@ def analyze_add_first_targets(rows, roster, parsed_damage, roles):
                     waves[-1].append(item)
             for wave_index, wave in enumerate(waves, 1):
                 target_counts = Counter(
-                    (item["target"], item["target_role"]) for item in wave
+                    (item["target"], item["target_role"], item["uncertain"]) for item in wave
                 )
                 target_summary = "；".join(
-                    "%s（%s）×%d" % (target, role, count)
-                    for (target, role), count in target_counts.most_common()
+                    "%s%s×%d" % (
+                        target,
+                        (
+                            "（%s%s）" % (
+                                role,
+                                "，可能非首个" if uncertain else "",
+                            )
+                            if role else
+                            "（可能非首个）" if uncertain else ""
+                        ),
+                        count,
+                    )
+                    for (target, role, uncertain), count in target_counts.most_common()
                 )
                 healer_checks = []
                 for item in wave:
@@ -720,7 +725,9 @@ def analyze_add_first_targets(rows, roster, parsed_damage, roles):
                     )
                     if check not in healer_checks:
                         healer_checks.append(check)
-                event_counts = Counter(item["event"] for item in wave)
+                markers = sorted({
+                    item["marker"] for item in wave if item["marker"] is not None
+                })
                 wave_groups.append({
                     "battle": battle["battle"],
                     "death_count": battle["death_count"],
@@ -734,22 +741,74 @@ def analyze_add_first_targets(rows, roster, parsed_damage, roles):
                         )
                     ),
                     "first_targets": target_summary,
-                    "events": "；".join(
-                        "%s×%d" % (event, count)
-                        for event, count in event_counts.most_common()
-                    ),
+                    "markers": "、".join(str(value) for value in markers) if markers else "无",
+                    "uncertain_count": sum(1 for item in wave if item["uncertain"]),
                     "healer_cast_check": (
                         "；".join(healer_checks)
                         if healer_checks else "本波首次目标无治疗"
                     ),
                 })
     return {
+        "available": bool(monster_records),
         "method": (
-            "按伤害事件间隔10秒切分战斗；排除Boss战，仅保留至少4名不同玩家死亡的小怪战斗段。"
-            "每只非首领NPC按唯一GUID取首次对玩家的SWING、SPELL_DMG、RANGE_DMG或定向SPELL_GO；"
-            "这表示首次观察到的攻击目标，不等同于客户端未记录的初始仇恨表。"
+            "正常离战优先切分，记录者死亡导致的离战忽略；无可靠离战时按伤害事件间隔10秒切分。"
+            "排除Boss战，仅保留至少4名不同玩家死亡的小怪战斗段。"
+            "首目标直接采用ChatLog插件的“怪物进战斗”记录，并按怪物GUID去重；"
+            "标有“发现时已在战斗”的记录保留并明确标为可能非首个。该项目只用于团队复盘，不计个人错误。"
         ),
         "waves": wave_groups,
+    }
+
+
+def analyze_support_metrics(rows, roster):
+    """统计DPS表附加的驱散、破甲与复活；无该职业功能时返回None。"""
+    raid_start_sec, raid_end_sec = seconds(RAID_START), seconds(RAID_END)
+    dispels = Counter()
+    armor_reductions = Counter()
+    resurrections = Counter()
+    seen = set()
+    all_spells = set(DISPEL_SPELLS + ARMOR_REDUCTION_SPELLS + RESURRECTION_SPELLS)
+    pattern = re.compile(r"(.+?)对(.+?)施放了(.+?)[。]?$")
+    for row in rows:
+        if not (raid_start_sec <= row["sec"] <= raid_end_sec):
+            continue
+        match = pattern.match(row["body"])
+        if not match or match.group(3) not in all_spells:
+            continue
+        caster = normalize_unit(match.group(1))
+        target = normalize_unit(match.group(2))
+        spell = match.group(3)
+        if caster not in roster:
+            continue
+        key = (row["ts"], caster, target, spell)
+        if key in seen:
+            continue
+        seen.add(key)
+        if spell in DISPEL_SPELLS:
+            dispels[caster] += 1
+        elif spell in ARMOR_REDUCTION_SPELLS:
+            armor_reductions[caster] += 1
+        elif spell in RESURRECTION_SPELLS and PLAYER_CLASSES.get(caster) != "德鲁伊":
+            resurrections[caster] += 1
+
+    players = {}
+    for player in roster:
+        class_name = PLAYER_CLASSES.get(player, "未识别")
+        players[player] = {
+            "dispel_count": dispels[player] if class_name in DISPEL_CLASSES else None,
+            "armor_reduction_count": (
+                armor_reductions[player] if class_name in ARMOR_REDUCTION_CLASSES else None
+            ),
+            "resurrection_count": (
+                resurrections[player] if class_name in RESURRECTION_CLASSES else None
+            ),
+        }
+    return {
+        "method": (
+            "按成功施放行去重计数；可执行该功能但没有记录显示0，无该职业功能显示“-”。"
+            "复活只统计牧师复活术、圣骑士救赎和萨满先祖之魂，德鲁伊不计。"
+        ),
+        "players": players,
     }
 
 
@@ -808,7 +867,11 @@ def analyze_dps(rows, roster):
     total_duration = sum(right - left for left, right in windows)
     players = []
     for player, damage in sorted(total_by_player.items(), key=lambda item: -item[1]):
-        class_name = infer_class(total_spells[player])
+        class_name = (
+            PLAYER_CLASSES.get(player) or infer_class(total_spells[player])
+            if FEATURES.get("dps_support_metrics")
+            else infer_class(total_spells[player])
+        )
         players.append({
             "name": player,
             "class": class_name,
@@ -2231,6 +2294,13 @@ def _analyze_sanf_kill(
     }
 
 
+IGNORED_REGULAR_CONSUMABLES = {"屠魔药剂", "诺格弗格药剂"}
+
+
+def is_tracked_regular_consumable(name):
+    return "药剂" in name and name not in IGNORED_REGULAR_CONSUMABLES
+
+
 def analyze_consumables(rows, roster, parsed_damage, roles):
     gains = defaultdict(list)
     losses = defaultdict(list)
@@ -2260,7 +2330,10 @@ def analyze_consumables(rows, roster, parsed_damage, roles):
     for player in sorted(roster):
         player_gains = sorted(gains[player], key=lambda item: item["sec"])
         for loss in sorted(losses[player], key=lambda item: item["sec"]):
-            if not (raid_start_sec <= loss["sec"] <= raid_end_sec) or loss["name"] == "屠魔药剂":
+            if (
+                not (raid_start_sec <= loss["sec"] <= raid_end_sec)
+                or loss["name"] in IGNORED_REGULAR_CONSUMABLES
+            ):
                 continue
             next_gain = next((item for item in player_gains if item["name"] == loss["name"] and item["sec"] >= loss["sec"]), None)
             delay = next_gain["sec"] - loss["sec"] if next_gain and next_gain["sec"] <= raid_end_sec else None
@@ -2279,7 +2352,10 @@ def analyze_consumables(rows, roster, parsed_damage, roles):
     death_issues = []
     for player in sorted(roster):
         player_gains = sorted(gains[player], key=lambda item: item["sec"])
-        regular_gains = [item for item in player_gains if "药剂" in item["name"] and item["name"] != "屠魔药剂"]
+        regular_gains = [
+            item for item in player_gains
+            if is_tracked_regular_consumable(item["name"])
+        ]
         first_death_sec = deaths[player][0]["sec"] if deaths[player] else raid_end_sec
         baseline_profile = set(item["name"] for item in regular_gains if item["sec"] < first_death_sec)
         for death_index, death in enumerate(deaths[player]):
@@ -2385,7 +2461,8 @@ def analyze_consumables(rows, roster, parsed_damage, roles):
 
 OWL_NAMES = ("红枭", "蓝枭")
 OWL_WAVE_GAP_MS = 60000
-OWL_FINAL_BURN_MS = 10000
+OWL_FINAL_BURN_MS = 15000
+OWL_FINAL_BURN_GRACE_MS = 1000
 OWL_LOW_HEALTH = 0.05
 
 
@@ -2429,7 +2506,10 @@ def wcl_owl_issues(roster, start_sec, end_sec):
         waves[-1].append((ts, guid))
     issues = []
     for wave_index, wave in enumerate(waves, 1):
-        final_burn = min(wave[0][0], wave[-1][0] - OWL_FINAL_BURN_MS)
+        final_burn = min(
+            wave[0][0],
+            wave[-1][0] - OWL_FINAL_BURN_MS - OWL_FINAL_BURN_GRACE_MS,
+        )
         counters = Counter()
         for death_ms, guid in wave:
             name = names.name(guid)
@@ -2459,7 +2539,7 @@ def wcl_owl_issues(roster, start_sec, end_sec):
                     "hits": offenders[player],
                     "damage": offender_damage[player],
                     "death_offset": round((death_ms - CUSTOM_DATA_ANCHOR_MS) / 1000 + anchor_sec - start_sec, 2),
-                    "method": "CustomData 按猫头鹰GUID与最大生命值判定5%阶段",
+                    "method": "CustomData按猫头鹰GUID与最大生命值判定5%阶段；全部死亡前15秒另加1秒日志容差",
                 })
     return issues
 
@@ -2625,7 +2705,7 @@ def analyze_narmuun(rows, roster, parsed_damage, roles):
             if wave_start <= row["sec"] < wave_end
             and row["body"] in ("红枭死亡了。", "蓝枭死亡了。")
         )
-        final_burn_start = min(deaths[0], deaths[-1] - 10.0) if deaths else wave_end
+        final_burn_start = min(deaths[0], deaths[-1] - 16.0) if deaths else wave_end
         for target in ("红枭", "蓝枭"):
             target_deaths = sorted(
                 row["sec"] for row in rows
@@ -3455,8 +3535,18 @@ def analyze_king(rows, roster, parsed_damage, roles):
         if not match:
             continue
         raw_player = match.group(1)
-        charm_owner = re.match(r"(.+?) \(皇后\)$", raw_player)
-        player = charm_owner.group(1) if charm_owner else normalize_unit(raw_player)
+        if raw_player in roster:
+            player = raw_player
+        else:
+            charm_owner = re.match(r"(.+?) \(皇后\)$", raw_player)
+            summoned_owner = re.match(r".+? \((.+?)\)$", raw_player)
+            if charm_owner:
+                player = charm_owner.group(1)
+            elif summoned_owner:
+                # 宠物、守护者或召唤物死亡不能归为主人死亡。
+                continue
+            else:
+                player = normalize_unit(raw_player)
         if player not in roster:
             continue
         attempt = next((
@@ -3485,7 +3575,12 @@ def analyze_king(rows, roster, parsed_damage, roles):
             if target in roster:
                 black_water_hits.append({"target": target, "sec": row["sec"], "damage": int(water.group(2))})
 
+    final_fury_sec = max(
+        (hit["sec"] for hit in fury_hits),
+        default=None,
+    )
     mechanic_deaths = []
+    ignored_final_fury_deaths = []
     for death in deaths:
         fury = next((
             hit for hit in reversed(fury_hits)
@@ -3509,13 +3604,20 @@ def analyze_king(rows, roster, parsed_damage, roles):
             else None
         )
         if fury:
-            mechanic_deaths.append({
+            item = {
                 "attempt": death["attempt"],
                 "player": death["player"],
                 "mechanic": "国王之怒",
                 "ts": death["ts"],
                 "damage": fury["damage"],
-            })
+            }
+            if (
+                final_fury_sec is not None
+                and 0 <= final_fury_sec - fury["sec"] <= 1.0
+            ):
+                ignored_final_fury_deaths.append(item)
+            else:
+                mechanic_deaths.append(item)
         elif water:
             mechanic_deaths.append({
                 "attempt": death["attempt"],
@@ -3624,6 +3726,7 @@ def analyze_king(rows, roster, parsed_damage, roles):
         "first_attempt_bishop_fear": first_attempt_bishop_fear,
         "opening_add_checks": opening_add_checks,
         "mechanic_deaths": mechanic_deaths,
+        "ignored_final_fury_deaths": ignored_final_fury_deaths,
         "late_bows": late_bows,
         "second_attempt_death_sequence": second_death_sequence,
         "first_charm_rule": "每名玩家三次尝试中的首次魅惑之心；3秒内解除视为及时自解，超过3秒或死亡前未解除列出。普通日志不记录解除手段，因此这是按持续时间判定。",
@@ -5465,7 +5568,7 @@ def build_error_summary(report, rows=None, roster=None):
         })
     report["_findings"] = findings
     return {
-        "method": "只统计能明确归因到个人的逐Boss机制、诅咒分工、团队Buff分工、准备与消耗品问题；桑夫大怪成功变身时全体物理近战各计1次；国王之怒致死计个人错误，但不作为灭团原因；噩梦爬行者按有效波次计错，挣脱镣铐按实际炸到的人数计次，其余同一人同一波/同一事件记1次，不按伤害跳数重复。团队性问题或责任人无法唯一确定的事件不计入个人排行。",
+        "method": "只统计能明确归因到个人的逐Boss机制、诅咒分工、团队Buff分工、准备与消耗品问题；桑夫大怪成功变身时全体物理近战各计1次；国王之怒致死计个人错误，但胜利结算的最后一波不计，且不作为灭团原因；噩梦爬行者按有效波次计错，挣脱镣铐按实际炸到的人数计次，其余同一人同一波/同一事件记1次，不按伤害跳数重复。团队性问题或责任人无法唯一确定的事件不计入个人排行。",
         "ranking": ranking,
         "wipe_causes": wipe_causes,
     }
@@ -5483,6 +5586,10 @@ def analyze(settings):
     RAID_GROUPS.update(CONFIG_RAID_GROUPS or chatlog["groups_at_first_pull"])
     dps, parsed_damage = analyze_dps(rows, roster)
     roles = analyze_roles(rows, roster, parsed_damage, dps["players"])
+    support_metrics = (
+        analyze_support_metrics(rows, roster)
+        if FEATURES.get("dps_support_metrics") else None
+    )
     role_by_name = dict((item["name"], item["role"]) for item in roles)
     for item in dps["players"]:
         role = role_by_name.get(item["name"])
@@ -5490,6 +5597,8 @@ def analyze(settings):
             item["group"] = "物理"
         elif role == "法术远程":
             item["group"] = "法系"
+        if support_metrics is not None:
+            item.update(support_metrics["players"].get(item["name"], {}))
     buffs = analyze_buffs(rows, roster, roles)
     sanf = analyze_sanf(rows, boss_roster(roster, "桑夫·塔斯达尔"), parsed_damage, roles)
     dispel_candidates = analyze_dispels(rows, roster, parsed_damage)
@@ -5545,6 +5654,12 @@ def analyze(settings):
             ),
         },
     }
+    if support_metrics is not None:
+        report["support_metrics"] = support_metrics
+    if FEATURES.get("add_first_targets"):
+        report["add_first_targets"] = analyze_add_first_targets(
+            rows, roster, parsed_damage, roles
+        )
     report["error_summary"] = build_error_summary(report, rows, roster)
     findings = report.pop("_findings")
     issues = [dict(item) for item in NAME_ISSUES]
