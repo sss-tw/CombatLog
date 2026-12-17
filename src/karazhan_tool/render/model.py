@@ -928,6 +928,9 @@ def build_model(report, notes=None):
     })
 
     anom = bosses["阿诺玛鲁斯"]
+    protection_title = "2. 开打时未吃奥术防护"
+    if anom.get("preparation_attempt"):
+        protection_title += f"（第{anom['preparation_attempt']}次，{anom['start']}）"
     attempt_column = [
         (lambda item: "第%d次（%s）" % (item["attempt"], item["attempt_result"]), "尝试")
     ] if any("attempt" in item for item in anom.get("overloads", [])) else []
@@ -950,7 +953,7 @@ def build_model(report, notes=None):
                 ("buff", "增益"), ("potion", "药剂"), ("racial", "种族"),
                 ("verified", "是否核实"), ("detail", "说明"),
             ]),
-            selected_table("2. 开打时未吃奥术防护", anom.get("arcane_protection_missing", []), [
+            selected_table(protection_title, anom.get("arcane_protection_missing", []), [
                 (lambda item: item, "玩家"),
             ]),
             selected_table("3. 奥术监牢驱散", anom.get("arcane_prisons", []), [

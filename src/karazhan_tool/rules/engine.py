@@ -303,22 +303,60 @@ def summarize_chatlog(roster):
     }
 
 
-def aura_holders_at(rows, roster, aura, cutoff_sec):
-    state = {}
+def aura_holders_at(rows, roster, aura, cutoff_sec, *, observations=(), clear_on_death=False):
+    changes = list(observations)
+    gained = re.compile(r"(.+?)(?:获得了|受到了)" + re.escape(aura) + r"(?:的效果|效果的影响)")
+    lost = re.compile(re.escape(aura) + r"效果从(.+?)身上消失")
     for row in rows:
         if row["sec"] > cutoff_sec:
             break
-        gain = re.match(r"(.+?)(?:获得了|受到了)" + re.escape(aura) + r"(?:的效果|效果的影响)", row["body"])
-        if gain:
-            player = normalize_unit(gain.group(1))
-            if player in roster:
-                state[player] = True
-        loss = re.match(re.escape(aura) + r"效果从(.+?)身上消失", row["body"])
-        if loss:
-            player = normalize_unit(loss.group(1))
-            if player in roster:
-                state[player] = False
-    return {player for player in roster if state.get(player)}
+        body = row["body"]
+        gain = gained.match(body)
+        match = gain or lost.match(body)
+        if match:
+            player = normalize_unit(match.group(1))
+        elif clear_on_death and body.endswith("死亡了。"):
+            # 宠物死亡不能清除主人的防护。
+            name = body[:-4]
+            player = normalize_unit(name) if name in PRONOUNS else name
+        else:
+            continue
+        changes.append((row["sec"], row.get("line", 0), player, bool(gain)))
+
+    state = {}
+    for sec, _, player, active in sorted(changes, key=lambda change: change[:2]):
+        if sec <= cutoff_sec and player in roster:
+            state[player] = active
+    return {player for player, active in state.items() if active}
+
+
+def _arcane_protection_observations(start):
+    """按普通日志时钟补入可见性快照和扩展日志的奥术防护变化。"""
+    for record in CHATLOG:
+        if record["kind"] == "snapshot":
+            yield record["sec"], record["line"], record["name"], "奥术防护" in record["buffs"]
+
+    spell_id = 17549
+    pull_ms = epoch_ms_at(start)
+    pull_sec = seconds(start)
+    names = wcl.UnitNames()
+    types = {"UNIT_INFO", "COMBATANT_INFO", "BUFF_ADD", "BUFF_REM", "DEATH"}
+    for event in wcl.iter_events(CUSTOM_DATA_FILES, end_ms=pull_ms, types=types):
+        names.update(event)
+        data = event.data
+        guid = data.get("unit") or data.get("guid")
+        if wcl.guid_kind(guid) != "player":
+            continue
+        if event.type == "UNIT_INFO":
+            active = spell_id in data["aura_stacks"]
+        elif event.type == "DEATH":
+            active = False
+        elif data.get("spell_id") == spell_id:
+            active = event.type == "BUFF_ADD"
+        else:
+            continue
+        # 同毫秒的 UNIT_INFO 与 BUFF_ADD 保持文件顺序，不能只取静态快照。
+        yield round(pull_sec + (event.ts - pull_ms) / 1000, 3), 0, names.name(guid), active
 
 
 def _name_issue(raw, chosen, candidates, reason):
@@ -4881,7 +4919,10 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
         | aura_holders_at(rows, roster, "野性赐福", start_sec)
     )
     resistance_potion_holders = aura_holders_at(rows, roster, "抗性", start_sec)
-    protection_holders = aura_holders_at(rows, roster, "奥术防护", start_sec)
+    protection_holders = aura_holders_at(
+        rows, roster, "奥术防护", start_sec,
+        observations=_arcane_protection_observations(start), clear_on_death=True,
+    )
     snapshots = anomalus_gear_snapshots(roster)
     # UNIT_INFO carries the actual aura snapshot and recovers long-lived buffs
     # that were already active when the text combat log began.
@@ -4988,6 +5029,9 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
     return {
         "start": start,
         "end": end,
+        "preparation_attempt": next(
+            (item["attempt"] for item in attempts if item["start"] == start), None
+        ),
         "resistance_scope": "装备、野性印记/赐福、魔法抗性药水、种族被动；缺少快照或有装备待补时只显示核验下限",
         "arcane_resistance": resistance_rows,
         "arcane_protection_missing": [

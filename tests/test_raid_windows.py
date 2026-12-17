@@ -1,4 +1,6 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from karazhan_tool.parser import local_lines
@@ -6,6 +8,57 @@ from karazhan_tool.rules import engine
 
 
 class RaidWindowTests(unittest.TestCase):
+    def test_arcane_protection_at_kill_pull(self):
+        start, end = "00:00:10.000", "00:00:20.000"
+        snapshots = [
+            dict(kind="snapshot", name=name, sec=sec, line=line, buffs=["奥术防护"])
+            for line, (name, sec) in enumerate([("甲", 5), ("乙", 6), ("丙", 7), ("丁", 11)], 1)
+        ]
+        rows = [
+            {"sec": sec, "line": line, "body": body}
+            for line, (sec, body) in enumerate([
+                (1, "奥术防护效果从甲身上消失。"),
+                (8, "奥术防护效果从乙身上消失。"),
+                (9, "丙死亡了。"),
+                (9, "小型奥术元素 (甲)死亡了。"),
+                (9, "戊获得了奥术防护的效果（1）。"),
+                (12, "奥术防护效果从甲身上消失。"),
+            ], 10)
+        ]
+        attempts = [
+            dict(attempt=1, result="灭团", start="00:00:00.000", end="00:00:04.000"),
+            dict(attempt=2, result="击杀", start=start, end=end),
+        ]
+        with patch.multiple(
+            engine, CHATLOG=snapshots, CUSTOM_DATA_FILES=[], CUSTOM_DATA_PATH=None,
+            CUSTOM_DATA_ANCHOR_MS=10000, CUSTOM_DATA_ANCHOR_TS=start,
+            ENCOUNTERS=[("阿诺玛鲁斯", start, end)], ATTEMPTS={"阿诺玛鲁斯": attempts},
+        ):
+            result = engine.analyze_anomalus(rows, set("甲乙丙丁戊己"), [], [{"name": "己", "role": "坦克"}])
+        self.assertEqual(result["preparation_attempt"], 2)
+        self.assertEqual(set(result["arcane_protection_missing"]), set("乙丙丁"))
+
+    def test_arcane_protection_from_extended_log(self):
+        start = "00:00:10.000"
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "events.txt"
+            path.write_text(
+                "5000|UNIT_INFO|0x0000000000000001|0|甲|1||17549=1\n"
+                "5000|UNIT_INFO|0x0000000000000002|0|乙|1||123=1\n"
+                "5000|BUFF_ADD|0x0000000000000002|2|17549|1\n"
+                "5000|UNIT_INFO|0x0000000000000003|0|丙|1||17549=1\n"
+                "6000|BUFF_REM|0x0000000000000003|2|17549|0\n"
+                "10001|BUFF_ADD|0x0000000000000003|2|17549|1\n",
+                encoding="utf-8",
+            )
+            with patch.multiple(engine, CHATLOG=[], CUSTOM_DATA_FILES=[path],
+                                CUSTOM_DATA_ANCHOR_MS=10000, CUSTOM_DATA_ANCHOR_TS=start):
+                holders = engine.aura_holders_at(
+                    [], set("甲乙丙"), "奥术防护", 10,
+                    observations=engine._arcane_protection_observations(start),
+                )
+        self.assertEqual(holders, set("甲乙"))
+
     def test_confirmed_melee_role_is_local_to_this_raid(self):
         damage = [
             {"sec": 10, "source": "甲", "target": "首领", "spell": spell, "damage": 100}
