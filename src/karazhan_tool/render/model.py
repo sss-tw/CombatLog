@@ -483,6 +483,8 @@ def build_model(report, notes=None):
     elapsed = dps.get("elapsed_time") or 0
     ranking = filtered_error_ranking(report)
     wipe_causes = report["error_summary"].get("wipe_causes", [])
+    windfury = report.get("windfury_coverage", {})
+    wind_available = bool(windfury.get("groups"))
     bosses = report["boss_analysis"]
     role_by_name = dict(
         (item.get("name"), item.get("role")) for item in report.get("roles", [])
@@ -504,14 +506,15 @@ def build_model(report, notes=None):
             callout(
                 "先看灭团责任链",
                 note("wipe_chain", "本周没有灭团。" if not wipe_causes else "；".join(
-                    "%s：%s" % (item.get("encounter"), item.get("error")) for item in wipe_causes
+                    "%s：%s" % (item.get("encounter"), item.get("error").rstrip("。")) for item in wipe_causes
                 )),
                 "danger",
             ),
             callout(
                 "个人排行口径",
                 compact(report["error_summary"]["method"])
-                + " 普通增益按玩家实际失效与补回时间展示；风怒因缺少八队分组不计入个人排行。",
+                + (" 风怒按同队战斗时间计算，覆盖不足80%按受影响的近战人数计错。"
+                   if wind_available else " 风怒缺少有效的同队战斗记录，不计入个人排行。"),
                 "warning",
             ),
         ],
@@ -572,7 +575,8 @@ def build_model(report, notes=None):
             selected_table("%d人职责" % len(report.get("roles", [])), report.get("roles", []), [
                 ("name", "玩家"), ("class", "职业"), ("role", "职责"),
                 ("healing_actions", "治疗动作"), ("tank_actions", "坦克动作"),
-                (lambda item: spell_summary(item.get("evidence")), "判定依据"),
+                (lambda item: ("本周已确认；" if item.get("role_confirmed") else "")
+                 + spell_summary(item.get("evidence")), "判定依据"),
             ]),
         ],
     })
@@ -697,7 +701,6 @@ def build_model(report, notes=None):
     blessing_rows.sort(key=lambda item: item["player"])
     druid_rows = [{"player": player, "casts": casts} for player, casts in sorted(druid_casts.items())]
     buff_gap_rows = report.get("buff_coverage", {}).get("issues", [])
-    windfury = report.get("windfury_coverage", {})
     sections.append({
         "title": "团队增益",
         "notes": [
@@ -708,8 +711,8 @@ def build_model(report, notes=None):
                 "骑士祝福只有王者、拯救、力量、智慧断档计错，光明等其余祝福只展示。",
             ),
             callout(
-                "风怒覆盖仍需分组",
-                windfury.get("reason") or "已按近战队伍统计风怒图腾覆盖率。",
+                "风怒覆盖" if wind_available else "风怒覆盖仍需分组",
+                windfury.get("reason") or windfury.get("method"),
                 "warning",
             ),
         ],
@@ -727,6 +730,12 @@ def build_model(report, notes=None):
                 ("duration", "战斗内缺失（秒）"), ("until_end", "持续至结束"),
                 ("counts_error", "是否计错"),
             ]),
+            *([selected_table("风怒图腾覆盖", windfury["groups"], [
+                ("group", "队伍"), ("shaman", "萨满"), ("melee_members", "同队近战"),
+                ("combat_duration", "同队战斗（秒）"), ("covered_duration", "覆盖（秒）"),
+                ("coverage_pct", "覆盖率（%）"),
+                (lambda item: item["error_weight"] if item["is_error"] else 0, "计错次数"),
+            ])] if wind_available else []),
         ],
     })
 
@@ -832,8 +841,8 @@ def build_model(report, notes=None):
             ),
             callout(
                 "猫头鹰判定",
-                "只统计四只全部死亡前10秒以外、猫头鹰已低于5%后的主动攻击；"
-                "最后10秒、既有持续伤害和死亡太快没打到均不计。",
+                "只查猫头鹰低于5%后的主动攻击，持续伤害不计。同波第一只死亡后不再计错；"
+                "四只全部死亡前最后15秒也不检查，另留1秒日志容差。",
                 "warning",
             ),
         ],
@@ -919,14 +928,18 @@ def build_model(report, notes=None):
     })
 
     anom = bosses["阿诺玛鲁斯"]
+    attempt_column = [
+        (lambda item: "第%d次（%s）" % (item["attempt"], item["attempt_result"]), "尝试")
+    ] if any("attempt" in item for item in anom.get("overloads", [])) else []
     sections.append({
         "title": "阿诺玛鲁斯",
         "notes": [
             callout(
                 "抗性与爆炸口径",
-                "奥抗合计装备、野性印记/赐福、魔法抗性药水和种族被动；装备快照不完整且低于180时只显示核验下限。"
-                "奥术超载只关联持有者死亡或效果消失前后1秒内对应的连续爆炸批次；"
-                "该窗口没有其他超载触发者时整批归因，且仅在人均全团伤害达到1200以上时计错。"
+                "奥抗合计装备、野性印记/赐福、魔法抗性药水和种族被动；缺少快照或有装备待补时只显示核验下限。"
+                "开怪准备和监牢看击杀局。超载按每次尝试分别结算，时间相对当次开怪。"
+                "持有者死亡或效果消失前后1秒内关联爆炸；连锁只记首次触发者，整批伤害不重复相加。"
+                "人均伤害超过1200，或有人被该批超过4000的伤害炸死，持有者计错。"
                 "前三个超载点名可继续攻击到效果剩余8秒，"
                 "其余点名仍按获得效果3秒后不得继续攻击。",
             ),
@@ -946,6 +959,7 @@ def build_model(report, notes=None):
                 ("dispelled", "已驱散"), ("dispeller", "驱散者"),
             ]),
             selected_table("4. 奥术超载爆炸", anom.get("overloads", []), [
+                *attempt_column,
                 ("player", "点名"), ("applied_offset", "获得"),
                 ("duration", "持续"), ("raid_hit_count", "炸到人数"),
                 ("raid_damage", "全团伤害"), ("average_raid_damage", "人均伤害"),
@@ -956,16 +970,19 @@ def build_model(report, notes=None):
                 ("soaked", "是否踩圈"),
             ]),
             selected_table("4.1 被奥术超载炸死且伤害未超过4000", anom.get("overload_death_issues", []), [
+                *attempt_column,
                 ("player", "玩家"), ("offset", "时间"), ("damage", "受到伤害"),
                 ("holders", "爆炸来源（持有者）"),
             ]),
             selected_table("5. 中超载超过允许时间仍攻击首领", anom.get("continued_attack_issues", []), [
+                *attempt_column,
                 ("player", "玩家"), ("target_order", "点名顺序"), ("applied_offset", "点名时间"),
                 ("allowed_until_offset", "允许攻击至"), ("rule", "判定规则"),
                 ("first_attack_offset", "首次攻击"), ("hits", "命中"),
                 ("damage", "伤害"), (lambda item: spell_summary(item.get("spells")), "技能"),
             ]),
             selected_table("6. 爆炸后直接攻击首领、未踩圈", anom.get("no_soak_issues", []), [
+                *attempt_column,
                 ("player", "玩家"), ("suppression_offset", "爆炸时间"),
                 ("first_attack_offset", "返回攻击"), ("hits", "命中"), ("damage", "伤害"),
             ]),
@@ -1222,6 +1239,7 @@ def build_model(report, notes=None):
         if item.get("mana_drain_counts_as_error")
     ]
     eye = meph.get("eye_duty") or {}
+    stop_at_55 = meph.get("stop_at_55", True)
     sections.append({
         "title": "孟菲斯托斯",
         "notes": [
@@ -1234,8 +1252,9 @@ def build_model(report, notes=None):
                 "恶魔之眼职责豁免",
                 "引眼：%s；陪同驱散：%s。两人不纳入噩梦爬行者转火检查。"
                 "爬行者只有开始无尽饥渴且实际吸到法力才计错；首领30%%以下豁免。"
-                "首领55%%至下一次水晶的停手检查排除坦克。"
-                % (eye.get("bait") or "未识别", eye.get("dispeller") or "未识别"),
+                % (eye.get("bait") or "未识别", eye.get("dispeller") or "未识别")
+                + ("首领55%至下一次水晶的停手检查排除坦克。" if stop_at_55
+                   else "本次打法无需在55%停手，继续攻击首领不计错。"),
                 "warning",
             ),
         ],
@@ -1259,7 +1278,7 @@ def build_model(report, notes=None):
                 ("ranged_noncontributors", "未转火远程"),
                 (lambda item: [player["player"] for player in item.get("ranged_contributors", [])], "参与转火"),
             ]),
-            selected_table("5. 首领55%至下一次水晶期间继续攻击", meph.get("forbidden_boss_attacks", []), [
+            selected_table("5. 首领55%至下一次水晶期间继续攻击" + ("" if stop_at_55 else "（仅展示，不计错）"), meph.get("forbidden_boss_attacks", []), [
                 ("player", "玩家"), ("first_offset", "首次攻击"),
                 ("hits", "命中"), ("damage", "伤害"),
                 (lambda item: spell_summary(item.get("spells")), "技能"),

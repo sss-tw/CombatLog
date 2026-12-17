@@ -900,7 +900,11 @@ def is_melee_shaman_profile(melee_actions, total_damage_actions):
     )
 
 
-def analyze_roles(rows, roster, parsed_damage, dps_players):
+def analyze_roles(rows, roster, parsed_damage, dps_players, role_overrides=None):
+    role_overrides = role_overrides or {}
+    for name, role in role_overrides.items():
+        if name not in roster or role not in ("坦克", "治疗", "物理近战", "物理远程", "法术远程"):
+            raise ValueError("无效的当周职责配置：%s → %s" % (name, role))
     raid_start_sec, raid_end_sec = seconds(RAID_START), seconds(RAID_END)
     damage_by_player = defaultdict(Counter)
     damage_amount_by_player = defaultdict(Counter)
@@ -990,7 +994,9 @@ def analyze_roles(rows, roster, parsed_damage, dps_players):
                 damage_actions[player],
             )
         )
-        if is_tank:
+        if player in role_overrides:
+            role = role_overrides[player]
+        elif is_tank:
             role = "坦克"
         elif is_healer:
             role = "治疗"
@@ -1014,6 +1020,7 @@ def analyze_roles(rows, roster, parsed_damage, dps_players):
             "name": player,
             "class": base_class,
             "role": role,
+            **({"role_confirmed": True} if player in role_overrides else {}),
             "healing_actions": heal_count,
             "healing": healing_amount[player],
             "damage_actions": damage_actions[player],
@@ -1313,6 +1320,43 @@ def analyze_buff_coverage(buff_summaries, parsed_damage, roster, roles):
     }
 
 
+def _windfury_windows(windows, roster, role_by_name):
+    """只在萨满与近战同队的战斗时段检查；同队时段相同的近战合并展示。"""
+    groups = {player: group for group, members in RAID_GROUPS.items() for player in members}
+    first_pull = min(seconds(start) for _, start, _ in ENCOUNTERS)
+    changes = [
+        record for record in CHATLOG
+        if record["kind"] in ("group", "leave_raid") and record["sec"] > first_pull
+    ]
+    shared = defaultdict(list)
+    index = 0
+    for left, right in windows:
+        while left < right:
+            while index < len(changes) and changes[index]["sec"] <= left:
+                change = changes[index]
+                groups[change["name"]] = change.get("group")
+                index += 1
+            end = min(right, changes[index]["sec"]) if index < len(changes) else right
+            for shaman, group in groups.items():
+                if not group or shaman not in roster or PLAYER_CLASSES.get(shaman) != "萨满":
+                    continue
+                for player, team in groups.items():
+                    if team != group or player == shaman or player not in roster:
+                        continue
+                    if role_by_name[player]["role"] not in ("坦克", "物理近战"):
+                        continue
+                    spans = shared[group, shaman, player]
+                    if spans and spans[-1][1] == left:
+                        spans[-1] = (spans[-1][0], end)
+                    else:
+                        spans.append((left, end))
+            left = end
+    batches = defaultdict(lambda: defaultdict(list))
+    for (group, shaman, player), spans in sorted(shared.items()):
+        batches[group, shaman][tuple(spans)].append(player)
+    return batches
+
+
 def analyze_windfury_coverage(rows, parsed_damage, roster, roles):
     if not RAID_GROUPS:
         return {
@@ -1329,8 +1373,7 @@ def analyze_windfury_coverage(rows, parsed_damage, roster, roles):
     }
     role_by_name = {item["name"]: item for item in roles}
     raid_start_sec, raid_end_sec = seconds(RAID_START), seconds(RAID_END)
-    windows = combat_windows(parsed_damage, roster)
-    total_combat = sum(right - left for left, right in windows)
+    raid_windows = combat_windows(parsed_damage, roster)
     casts_by_shaman = defaultdict(list)
     for row in rows:
         if not (raid_start_sec - 120.0 <= row["sec"] <= raid_end_sec):
@@ -1350,53 +1393,28 @@ def analyze_windfury_coverage(rows, parsed_damage, roster, roles):
                 "spell": spell,
             })
 
+    # 同队有多名萨满时，任一人的风怒都能覆盖队友；调离后不再为原队提供覆盖。
+    batches_by_shaman = _windfury_windows(raid_windows, roster, role_by_name)
+    active_by_group = defaultdict(list)
+    for (group, shaman), batches in batches_by_shaman.items():
+        casts = sorted(casts_by_shaman[shaman], key=lambda item: item["sec"])
+        spans = sorted({span for windows in batches for span in windows})
+        for index, cast in enumerate(casts):
+            if cast["spell"] != "风怒图腾":
+                continue
+            next_air_sec = casts[index + 1]["sec"] if index + 1 < len(casts) else raid_end_sec
+            end_sec = min(cast["sec"] + 120.0, next_air_sec, raid_end_sec)
+            for left, right in spans:
+                if left >= end_sec:
+                    break
+                if right > cast["sec"] and end_sec > cast["sec"]:
+                    active_by_group[group].append((max(left, cast["sec"]), min(right, end_sec)))
+
     coverage_rows = []
-    for group, members in sorted(RAID_GROUPS.items()):
-        shamans = [
-            player for player in members
-            if PLAYER_CLASSES.get(player) == "萨满" and player in roster
-        ]
-        melee = [
-            player for player in members
-            if player in role_by_name
-            and role_by_name[player]["role"] in ("坦克", "物理近战")
-        ]
-        if not shamans or not melee:
-            continue
-        for shaman in shamans:
-            casts = sorted(casts_by_shaman[shaman], key=lambda item: item["sec"])
-            active = []
-            for index, cast in enumerate(casts):
-                if cast["spell"] != "风怒图腾":
-                    continue
-                next_air_sec = (
-                    casts[index + 1]["sec"]
-                    if index + 1 < len(casts) else raid_end_sec
-                )
-                end_sec = min(cast["sec"] + 120.0, next_air_sec, raid_end_sec)
-                left = max(cast["sec"], raid_start_sec)
-                if end_sec <= left:
-                    continue
-                if active and left <= active[-1][1]:
-                    active[-1][1] = max(active[-1][1], end_sec)
-                else:
-                    active.append([left, end_sec])
-
-            covered_segments = []
-            for combat_left, combat_right in windows:
-                for active_left, active_right in active:
-                    left = max(combat_left, active_left)
-                    right = min(combat_right, active_right)
-                    if right <= left:
-                        continue
-                    if covered_segments and left <= covered_segments[-1][1]:
-                        covered_segments[-1][1] = max(
-                            covered_segments[-1][1], right
-                        )
-                    else:
-                        covered_segments.append([left, right])
-            covered = sum(right - left for left, right in covered_segments)
-
+    for (group, shaman), batches in batches_by_shaman.items():
+        active = sorted(active_by_group[group])
+        for windows, melee in batches.items():
+            total_combat = sum(right - left for left, right in windows)
             gaps = []
             for combat_left, combat_right in windows:
                 cursor = combat_left
@@ -1410,6 +1428,7 @@ def analyze_windfury_coverage(rows, parsed_damage, roster, roles):
                         break
                 if cursor < combat_right:
                     gaps.append([cursor, combat_right])
+            covered = total_combat - sum(right - left for left, right in gaps)
             gaps = [
                 {
                     "start_offset": round(left - raid_start_sec, 3),
@@ -1429,7 +1448,7 @@ def analyze_windfury_coverage(rows, parsed_damage, roster, roles):
                 ),
                 "error_weight": len(melee),
                 "windfury_casts": sum(
-                    1 for item in casts if item["spell"] == "风怒图腾"
+                    1 for item in casts_by_shaman[shaman] if item["spell"] == "风怒图腾"
                 ),
                 "combat_duration": round(total_combat, 3),
                 "covered_duration": round(covered, 3),
@@ -1444,9 +1463,9 @@ def analyze_windfury_coverage(rows, parsed_damage, roster, roles):
                 ),
             })
     return {
-        "method": "按萨满每次风怒图腾施放起算120秒；施放其他空气图腾时提前终止，并仅与团队实际战斗窗口取交集。",
+        "method": "风怒图腾持续120秒，其他空气图腾会提前覆盖。仅统计萨满与近战同队的战斗时间，按调组和离团记录切分，同队多名萨满的覆盖取并集；覆盖率低于80%按受影响人数计错。",
         "totem_duration": 120.0,
-        "combat_duration": round(total_combat, 3),
+        "combat_duration": round(sum(right - left for left, right in raid_windows), 3),
         "groups": coverage_rows,
     }
 
@@ -4839,6 +4858,7 @@ def analyze_mephistroth(rows, roster, parsed_damage, roles):
         "crawler_waves": crawler_waves,
         "fifty_five_method": "旧日志无血量，按孟菲斯托斯本体可见总承伤累计45%点倒推55%血量",
         "fifty_five_offset": round(fifty_five_sec - start_sec, 3),
+        "stop_at_55": FEATURES.get("mephistroth_stop_at_55", True),
         "next_crystal_offset": round(next_crystal_sec - start_sec, 3),
         "forbidden_boss_attacks": forbidden_boss_attacks,
         "crystal_waves": crystal_waves,
@@ -4851,10 +4871,7 @@ def analyze_mephistroth(rows, roster, parsed_damage, roles):
 
 def analyze_anomalus(rows, roster, parsed_damage, roles):
     start, end = encounter_window("阿诺玛鲁斯")
-    resolution_end = clock_label(seconds(end) + 12.0)
     start_sec, end_sec = seconds(start), seconds(end)
-    resolution_end_sec = seconds(resolution_end)
-    row_bodies = {row["line"]: row["body"] for row in rows}
     tanks = {
         item["name"] for item in roles if item["role"] == "坦克"
     }
@@ -4958,6 +4975,37 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
             "spell": dispel_spell,
         })
 
+    results = defaultdict(list)
+    attempts = ATTEMPTS["阿诺玛鲁斯"]
+    for attempt in attempts:
+        left, right = seconds(attempt["start"]), seconds(attempt["end"])
+        batch = _anomalus_overloads(rows, roster, parsed_damage, left, right)
+        for key, items in batch.items():
+            if len(attempts) > 1:
+                for item in items:
+                    item.update(attempt=attempt["attempt"], attempt_result=attempt["result"])
+            results[key].extend(items)
+    return {
+        "start": start,
+        "end": end,
+        "resistance_scope": "装备、野性印记/赐福、魔法抗性药水、种族被动；缺少快照或有装备待补时只显示核验下限",
+        "arcane_resistance": resistance_rows,
+        "arcane_protection_missing": [
+            player for player in sorted(roster)
+            if player not in protection_holders and player not in tanks
+        ],
+        "arcane_prisons": prisons,
+        **results,
+    }
+
+
+def _anomalus_overloads(rows, roster, parsed_damage, start_sec, end_sec):
+    # 击杀前最后一次点名可在首领死后结算；延长结算窗口，不延长攻击检查。
+    resolution_end_sec = end_sec + 16.0
+    rows = [row for row in rows if start_sec <= row["sec"] <= resolution_end_sec]
+    parsed_damage = [event for event in parsed_damage if start_sec <= event["sec"] <= resolution_end_sec]
+    row_bodies = {row["line"]: row["body"] for row in rows}
+
     def is_active_boss_damage(event):
         body = row_bodies.get(event["line"], "")
         return (
@@ -4969,8 +5017,7 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
             and "使阿诺玛鲁斯受到了" not in body
         )
 
-    active_boss_damage = [event for event in parsed_damage if is_active_boss_damage(event)]
-    active_boss_actions = list(active_boss_damage)
+    active_boss_actions = [event for event in parsed_damage if is_active_boss_damage(event)]
     for row in rows:
         if not (start_sec <= row["sec"] <= end_sec) or "阿诺玛鲁斯" not in row["body"]:
             continue
@@ -4999,8 +5046,7 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
     active_boss_actions.sort(key=lambda item: (item["sec"], item["line"]))
     explosion_events = [
         event for event in parsed_damage
-        if start_sec <= event["sec"] <= resolution_end_sec
-        and event["source"] == "阿诺玛鲁斯"
+        if event["source"] == "阿诺玛鲁斯"
         and event["spell"] == "奥术爆炸"
         and event["target"] in roster
     ]
@@ -5020,17 +5066,13 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
         pulse["last_hit"][event["target"]] = event["sec"]
 
     overloads = []
-    seen_applications = set()
     active_overloads = {}
+    deaths = []
     for row in rows:
-        if not (start_sec <= row["sec"] <= resolution_end_sec):
-            continue
         applied = re.match(r"(.+?)受到了奥术超载效果的影响", row["body"])
         if applied:
             target = normalize_unit(applied.group(1))
-            key = (target, row["sec"])
-            if target in roster and key not in seen_applications:
-                seen_applications.add(key)
+            if target in roster and row["sec"] <= end_sec and target not in active_overloads:
                 episode = {"target": target, "applied_sec": row["sec"]}
                 overloads.append(episode)
                 active_overloads[target] = episode
@@ -5042,14 +5084,12 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
             if episode and "removed_sec" not in episode:
                 episode["removed_sec"] = row["sec"]
 
-    deaths = []
-    for row in rows:
-        if start_sec <= row["sec"] <= resolution_end_sec:
-            death = re.match(r"(.+?)死亡了", row["body"])
-            if death:
-                target = normalize_unit(death.group(1))
-                if target in roster:
-                    deaths.append((target, row["sec"]))
+        death = re.match(r"(.+?)死亡了", row["body"])
+        if death:
+            target = normalize_unit(death.group(1))
+            if target in roster:
+                deaths.append((target, row["sec"]))
+                active_overloads.pop(target, None)
 
     # 炸死：被该次爆炸命中后0.5秒内死亡。
     for pulse in explosion_pulses:
@@ -5062,15 +5102,12 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
     suppression_gains = {}
     unstable_hits = defaultdict(list)
     for row in rows:
-        if not (start_sec <= row["sec"] <= resolution_end_sec):
-            continue
         gain = re.match(r"(.+?)受到了奥术抑制效果的影响", row["body"])
         if gain:
             suppression_gains.setdefault(normalize_unit(gain.group(1)), []).append(row["sec"])
     for event in parsed_damage:
         if (
-            start_sec <= event["sec"] <= resolution_end_sec
-            and event["source"] == "阿诺玛鲁斯"
+            event["source"] == "阿诺玛鲁斯"
             and event["spell"] == "不稳定魔法"
             and event["target"] in roster
         ):
@@ -5152,7 +5189,7 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
             "applied_offset": round(applied_sec - start_sec, 3),
             "resolved_offset": round(resolved_sec - start_sec, 3),
             "duration": round(resolved_sec - applied_sec, 3),
-            "trigger": "持有者死亡" if death_sec is not None else "15秒读条结束",
+            "trigger": "持有者死亡" if death_sec is not None else "超载效果消失",
             "raid_hit_count": len(pulse["targets"]) if pulse else 0,
             "raid_damage": pulse["damage"] if pulse else 0,
             "average_raid_damage": (
@@ -5195,15 +5232,6 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
     mark_chained_overloads(overload_results)
 
     return {
-        "start": start,
-        "end": end,
-        "resistance_scope": "装备、野性印记/赐福、魔法抗性药水、种族被动；低于180的装备检查快照不视为完整值",
-        "arcane_resistance": resistance_rows,
-        "arcane_protection_missing": [
-            player for player in sorted(roster)
-            if player not in protection_holders and player not in tanks
-        ],
-        "arcane_prisons": prisons,
         "overloads": overload_results,
         "overload_death_issues": overload_death_issues,
         "continued_attack_issues": continued_attack_issues,
@@ -5214,6 +5242,9 @@ def analyze_anomalus(rows, roster, parsed_damage, roles):
 # 灭团时间线按首领挑选关键事件：首领/小怪读条、全团点名、首领获得的效果、
 # 关键单位死亡、成片命中团员的技能。团员死亡总是列出。
 WIPE_TIMELINE_SPECS = {
+    "阿诺玛鲁斯": {
+        "damage_spells": ["奥术爆炸"],
+    },
     "魔网观察者因塔苟斯": {
         "casts": {
             "魔网观察者因塔苟斯": ["召唤魔鳞观察者", "召唤魔鳞幼龙", "魔线扰动"],
@@ -5241,7 +5272,7 @@ WIPE_TIMELINE_SPECS = {
 }
 
 
-def _wipe_attempt_timeline(rows, roster, boss, attempt):
+def _wipe_attempt_timeline(rows, roster, boss, attempt, deaths=None):
     spec = WIPE_TIMELINE_SPECS.get(boss)
     window = next((
         item for item in ATTEMPTS.get(boss) or [] if item.get("attempt") == attempt
@@ -5309,7 +5340,10 @@ def _wipe_attempt_timeline(rows, roster, boss, attempt):
                 if not death_cluster:
                     death_cluster.append(sec)
                 hit = last_hit.get(player)
-                death_cluster.append((player, hit[1] if hit and sec - hit[0] <= 3.0 else None))
+                last_spell = hit[1] if hit and sec - hit[0] <= 3.0 else None
+                death_cluster.append((player, last_spell))
+                if deaths is not None:
+                    deaths.append({"player": player, "ts": row["ts"], "last_spell": last_spell})
             elif name in spec.get("unit_deaths", []):
                 run = unit_death_runs.get(name)
                 if run and sec - run[-1] <= 10.0:
@@ -5536,8 +5570,9 @@ def build_error_summary(report, rows=None, roster=None):
         if wave["mana_drain_counts_as_error"]:
             for player in wave["ranged_noncontributors"]:
                 add(player, "孟菲斯托斯", "噩梦爬行者吸蓝前未转火", src=(wave,))
-    for item in mephistroth["forbidden_boss_attacks"]:
-        add(item["player"], "孟菲斯托斯", "55%停手阶段仍攻击Boss", src=(item,))
+    if mephistroth.get("stop_at_55", True):
+        for item in mephistroth["forbidden_boss_attacks"]:
+            add(item["player"], "孟菲斯托斯", "55%停手阶段仍攻击Boss", src=(item,))
 
     ranking = []
     all_players = report["metadata"]["roster"]
@@ -5566,16 +5601,18 @@ def build_error_summary(report, rows=None, roster=None):
             item for item in boss_report.get("large_add_transformations", [])
             if item.get("attempt") == cause["attempt"]
         ), {})
+        deaths = []
+        timeline = rows is not None and _wipe_attempt_timeline(
+            rows, roster, cause["boss"], cause["attempt"], deaths
+        )
         wipe_causes.append({
             "encounter": cause["encounter"],
             "responsible": cause["responsible"],
             "involved": transformation.get("responsible", []),
             "error": cause["error"],
             "result": cause["result"],
-            "timeline": (
-                rows is not None and _wipe_attempt_timeline(rows, roster, cause["boss"], cause["attempt"])
-            ) or attempt.get("key_mechanic_timeline", []),
-            "deaths": attempt.get("deaths", []),
+            "timeline": timeline or attempt.get("key_mechanic_timeline", []),
+            "deaths": attempt.get("deaths") or deaths,
         })
     report["_findings"] = findings
     return {
@@ -5596,7 +5633,7 @@ def analyze(settings):
     RAID_GROUPS.clear()
     RAID_GROUPS.update(CONFIG_RAID_GROUPS or chatlog["groups_at_first_pull"])
     dps, parsed_damage = analyze_dps(rows, roster)
-    roles = analyze_roles(rows, roster, parsed_damage, dps["players"])
+    roles = analyze_roles(rows, roster, parsed_damage, dps["players"], settings.get("role_overrides"))
     support_metrics = (
         analyze_support_metrics(rows, roster)
         if FEATURES.get("dps_support_metrics") else None

@@ -77,6 +77,7 @@ def build_settings(config: RaidConfig, roster: FrozenRoster, rules: dict) -> dic
         "wipe_causes": analysis.get("wipe_causes") or [],
         "known_units": list(config.raw.get("known_units") or []),
         "raid_groups": config.raw.get("raid_groups") or {},
+        "role_overrides": config.raw.get("role_overrides") or {},
         "features": config.raw.get("features") or {},
         "raid_start": config.raid_start,
         "raid_end": config.raid_end,
@@ -119,7 +120,8 @@ def attach_evidence(
     for item in raw_findings:
         rule_id = "%s.%s" % (prefixes.get(item["boss"], "misc"), item["issue"])
         counters[rule_id] = counters.get(rule_id, 0) + 1
-        window = _attempt_window(item, (attempts or {}).get(item["boss"]) or []) or windows.get(item["boss"])
+        boss_attempts = (attempts or {}).get(item["boss"]) or []
+        window = _attempt_window(item, boss_attempts) or windows.get(item["boss"])
         moments = _moments(item["sources"], window)
         aliases = _aliases(item["player"], logger)
         extra = tuple((rule_keywords or {}).get(rule_id, ()))
@@ -137,7 +139,11 @@ def attach_evidence(
             "assumptions": _assumptions(item["sources"]),
         }
         if window is not None:
-            finding["encounter_id"] = prefixes.get(item["boss"], "misc") + ".01"
+            number = next((
+                attempt["attempt"] for attempt in boss_attempts
+                if (engine.seconds(attempt["start"]), engine.seconds(attempt["end"])) == window
+            ), 1)
+            finding["encounter_id"] = "%s.%02d" % (prefixes.get(item["boss"], "misc"), number)
             finding["window"] = {
                 "start": engine.clock_label(window[0]),
                 "end": engine.clock_label(window[1]),
@@ -164,6 +170,26 @@ def _evidence_for(item, rows, secs, moments, aliases, window, extra_keywords=())
             return
         seen.add(row["line"])
         evidence.append({"line": row["line"], "timestamp": row["ts"], "purpose": purpose})
+
+    for source in item["sources"]:
+        if not isinstance(source, dict) or not source.get("shaman") or not source.get("gaps"):
+            continue
+        gap = max(source["gaps"], key=lambda entry: entry["duration"])
+        start = engine.seconds(engine.RAID_START) + gap["start_offset"]
+        end = engine.seconds(engine.RAID_START) + gap["end_offset"]
+        for player in (source["shaman"], source["melee_members"][0]):
+            group = next((record for record in reversed(engine.CHATLOG)
+                          if record["kind"] == "group" and record["name"] == player
+                          and record["sec"] <= start + 0.001), None)
+            keep(group, "最长断档时的分组")
+        casts = [row for row in rows if row["body"].startswith(source["shaman"] + "施放了")
+                 and row["body"].endswith("图腾。")]
+        keep(next((row for row in reversed(casts) if row["sec"] <= start), None), "断档前最近图腾")
+        keep(next((row for row in casts if row["sec"] >= end - 0.001
+                   and "风怒图腾" in row["body"]), None), "断档后首次风怒")
+        if not evidence:
+            keep(_first_row(rows, secs, (start, end), aliases), "最长断档期间萨满在场记录")
+        return evidence, "medium"
 
     keywords = _keywords(item) + tuple(extra_keywords)
     for moment, purpose in moments:

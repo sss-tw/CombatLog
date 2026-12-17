@@ -396,6 +396,10 @@
    "name": "芬克的剥皮刀",
    "arcane": 0
   },
+  "12798": {
+   "name": "歼灭者",
+   "arcane": 0
+  },
   "12846": {
    "name": "银色黎明委任徽章",
    "arcane": 0
@@ -3732,6 +3736,10 @@
    "name": "木喉的团结",
    "arcane": 0
   },
+  "33280": {
+   "name": "枯萎信使之靴",
+   "arcane": 0
+  },
   "33283": {
    "name": "邪神之牙",
    "arcane": 0
@@ -4522,6 +4530,14 @@
   },
   "47174": {
    "name": "碎地者腕甲",
+   "arcane": 0
+  },
+  "47175": {
+   "name": "碎地者手甲",
+   "arcane": 0
+  },
+  "47176": {
+   "name": "碎地者腰带",
    "arcane": 0
   },
   "47178": {
@@ -5572,6 +5588,10 @@
    "name": "潮汐神像",
    "arcane": 0
   },
+  "55498": {
+   "name": "深海贝壳",
+   "arcane": 0
+  },
   "55501": {
    "name": "无尽峡谷之球",
    "arcane": 0
@@ -5714,6 +5734,10 @@
   },
   "56060": {
    "name": "熔火升华之冠",
+   "arcane": 0
+  },
+  "56063": {
+   "name": "守御护符",
    "arcane": 0
   },
   "56066": {
@@ -6582,6 +6606,7 @@
   "Boots of the Shadow Flame": 0,
   "Boots of the Talon": 0,
   "Bracelets of Royal Redemption": 0,
+  "Bracers of Arcane Accuracy": 0,
   "Bracers of Brutality": 0,
   "Bracers of Faith": 0,
   "Breastplate of Ten Storms": 0,
@@ -6752,6 +6777,9 @@
   "Epaulets of the Guardian": 0,
   "Ephanel, Dawn of Ruination": 0,
   "Ethereal Helmet": 30,
+  "Ethereal Leggings": 30,
+  "Ethereal Shoulder Pads": 20,
+  "Ethereal Tunic": 30,
   "Eyestalk Waist Cord": 0,
   "Felforged Nathrezan Veil": 0,
   "Finkle's Skinner": 0,
@@ -7103,6 +7131,7 @@
   "Water Trudgers": 0,
   "White Dress Shirt": 0,
   "Widow's Remorse": 0,
+  "Will of Arlokk": 0,
   "Wing of the Time-Lord": 0,
   "Wingbone Vambraces": 0,
   "Wood Snake's Year Shirt": 0,

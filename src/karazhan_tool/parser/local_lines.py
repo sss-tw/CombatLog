@@ -16,7 +16,7 @@ ADDON_NOISE_PREFIXES = ("Error:", "Error：", "[DPSMate", "DPSMate", "[Nampower"
 
 _SNAPSHOT_RE = re.compile(r"^快照\((?P<reason>[^)]+)\) (?P<name>\S+) buff：(?P<buffs>.*)$")
 _OUT_OF_SIGHT_RE = re.compile(r"^不在视野 (?P<name>\S+)$")
-_GROUP_RE = re.compile(r"^分组 (?P<name>\S+) (?P<class_id>[A-Z]+) (?P<group>\d+)$")
+_GROUP_RE = re.compile(r"^分组 (?P<name>\S+) (?P<class_id>[A-Z]+|[\u4e00-\u9fff]+) (?P<group>[1-8])$")
 _LEAVE_RE = re.compile(r"^离开团队 (?P<name>\S+)$")
 _MONSTER_COMBAT_RE = re.compile(
     r"^怪物进战斗 (?P<monster>.+?)"
